@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project version="4">
+  <component name="PublishConfigData" autoUpload="Always" serverName="lsh_23110240117@10.193.2.99:30087 password" autoUploadExternalChanges="true">
+    <serverData>
+      <paths name="lsh_23110240117@10.193.2.99:30087 password">
+        <serverdata>
+          <mappings>
+            <mapping deploy="/cpfs01/projects-HDD/cfff-0082a359858b_HDD/lsh_23110240117/Lane_Level/ScgVAE/ScgVAE" local="$PROJECT_DIR$" web="/" />
+          </mappings>
+        </serverdata>
+      </paths>
+    </serverData>
+    <option name="myAutoUpload" value="ALWAYS" />
+  </component>
+</project>

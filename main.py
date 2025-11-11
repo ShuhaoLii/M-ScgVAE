@@ -4,15 +4,141 @@ import numpy as np
 import os
 import torch
 import time
-from util.adjacency_matrix import make_graph_inputs
-from McgVAE.McgVAE import McgVAE
+import math
+import json
+from pathlib import Path
+from ScgVAE.ScgVAE import ScgVAE
 from args import arguments
 
 args = arguments()
 device = torch.device("cuda:{}".format(args.gpu)) if torch.cuda.is_available() else torch.device("cpu")
 
+import random, numpy as np, torch
+def fix_seed(seed):
+    random.seed(seed); np.random.seed(seed)
+    torch.manual_seed(seed); torch.cuda.manual_seed_all(seed)
+    torch.backends.cudnn.deterministic = True
+    torch.backends.cudnn.benchmark = False
+fix_seed(args.seed)
+
+class EarlyStopping:
+    """
+    The monitored metric 'value' is the smaller-the-better (e.g., val_loss).
+    Only when value < best - min_delta is it considered an "improvement".
+    Here min_delta is set to 1e-4, i.e., improvements are judged at 4 decimal places.
+    """
+    def __init__(self, patience: int, min_delta: float = 1e-4, eps: float = 1e-12):
+        self.patience = patience
+        self.min_delta = float(min_delta)
+        self.eps = float(eps)      # prevent floating-point boundary errors
+        self.best = None
+        self.num_bad = 0
+        self.should_stop = False
+
+    def step(self, value: float) -> bool:
+        # Ignore NaN/Inf
+        if value is None or not (value == value) or value == float("inf") or value == float("-inf"):
+            self.num_bad += 1
+            if self.num_bad >= self.patience:
+                self.should_stop = True
+            return False
+
+        if self.best is None or (value + self.eps) < (self.best - self.min_delta):
+            self.best = float(value)
+            self.num_bad = 0
+            return True  # improved
+        else:
+            self.num_bad += 1
+            if self.num_bad >= self.patience:
+                self.should_stop = True
+            return False  # not improved
+
+def build_ckpt_paths(dataset_name: str, horizon: int, root: str = "./checkpoints"):
+    Path(root).mkdir(parents=True, exist_ok=True)
+    stem = f"{dataset_name}_H{horizon}_best"
+    ckpt_path = os.path.join(root, f"{stem}.pt")
+    meta_path = os.path.join(root, f"{stem}.json")
+    return ckpt_path, meta_path
+
+
+def maybe_load_existing_best(meta_path: str):
+    """
+    If metadata for a previously best model (containing best_metric) exists,
+    load it to avoid repeated saving. Returns best_metric or None.
+    """
+    try:
+        if os.path.exists(meta_path):
+            with open(meta_path, "r") as f:
+                meta = json.load(f)
+            return float(meta.get("best_metric", None))
+    except Exception:
+        pass
+    return None
+
+
+def save_best_checkpoint(ckpt_path: str, meta_path: str, *,
+                         model, optimizer, scheduler,
+                         loss_balancer=None, best_metric: float, extra_args: dict = None):
+    state = {
+        "model_state_dict": model.state_dict(),
+        "optimizer_state_dict": optimizer.state_dict() if optimizer is not None else None,
+        "scheduler_state_dict": scheduler.state_dict() if scheduler is not None else None,
+        "best_metric": best_metric,
+        "extra_args": extra_args or {},
+    }
+    if loss_balancer is not None:
+        state["loss_balancer_state_dict"] = loss_balancer.state_dict()
+
+    torch.save(state, ckpt_path)
+    with open(meta_path, "w") as f:
+        json.dump({"best_metric": best_metric}, f)
+    print(f"[checkpoint] saved best to: {ckpt_path}  (best_metric={best_metric:.6f})")
+
+
+def load_checkpoint(ckpt_path: str, *, model, optimizer=None, scheduler=None,
+                    loss_balancer=None, map_location="cpu"):
+    state = torch.load(ckpt_path, map_location=map_location)
+    model.load_state_dict(state["model_state_dict"])
+    if optimizer is not None and state.get("optimizer_state_dict") is not None:
+        optimizer.load_state_dict(state["optimizer_state_dict"])
+    if scheduler is not None and state.get("scheduler_state_dict") is not None:
+        scheduler.load_state_dict(state["scheduler_state_dict"])
+    if loss_balancer is not None and state.get("loss_balancer_state_dict") is not None:
+        loss_balancer.load_state_dict(state["loss_balancer_state_dict"])
+    return state
+
+class LossBalancer(torch.nn.Module):
+    """
+    Homoscedastic Uncertainty Weighting (recommended):
+      L = (1/(2σ_lane^2)) * L_lane + (1/(2σ_road^2)) * L_road + log σ_lane + log σ_road
+    We treat s = log σ as learnable parameters so that training can automatically learn branch weights.
+    """
+    def __init__(self, init_log_sigma_lane: float = 0.0, init_log_sigma_road: float = 0.0):
+        super().__init__()
+        self.log_sigma_lane = torch.nn.Parameter(torch.tensor(init_log_sigma_lane))
+        self.log_sigma_road = torch.nn.Parameter(torch.tensor(init_log_sigma_road))
+
+    def forward(self, loss_lane: torch.Tensor, loss_road: torch.Tensor) -> torch.Tensor:
+        s_l, s_r = self.log_sigma_lane, self.log_sigma_road
+        inv_var_lane = torch.exp(-2.0 * s_l)
+        inv_var_road = torch.exp(-2.0 * s_r)
+        # 0.5 * (L/σ^2) + log σ
+        balanced = 0.5 * (inv_var_lane * loss_lane + inv_var_road * loss_road) + (s_l + s_r)
+        return balanced
+
+    @torch.no_grad()
+    def current_weights_soft(self):
+        """
+        Visualize the current "soft weights" (for logging only): w ∝ 1/σ^2, then normalized.
+        """
+        s_l, s_r = float(self.log_sigma_lane), float(self.log_sigma_road)
+        wl = math.exp(-2.0 * s_l)
+        wr = math.exp(-2.0 * s_r)
+        s = wl + wr
+        return wl / s, wr / s
+
 def count_parameters(model):
-    """统计模型参数"""
+    """Count trainable model parameters."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 class DataLoader (object):
@@ -136,20 +262,36 @@ def prepare_data(x, y,type):
     return x.to (device), y.to (device)
 
 
-def masked_mae_loss(y_pred, y_true):
-    mask = (y_true != 0).float ()
-    mask /= mask.mean ()
-    loss = torch.abs (y_pred - y_true)
-    loss = loss * mask
-    # trick for nans: https://discuss.pytorch.org/t/how-to-set-nan-in-tensor-to-0/3918/3
-    loss[loss != loss] = 0
-    return loss.mean ()
+def compute_loss(y_true, y_predicted, scaler, loss_type: str = "mae", huber_delta: float = 1.0):
+    """
+    Compute loss for a single branch (lane or road), and de-standardize with its corresponding scaler.
+    - y_true, y_predicted: both shaped [B, N, H] (consistent with your current code)
+    - scaler: StandardScaler (use standard_scaler_lane for lane; standard_scaler_road for road)
+    - loss_type: "mae" | "mse" | "huber" (default "mae"; keep unchanged for now)
+    """
+    # Inverse normalization back to original units
+    y_true = scaler.inverse_transform(y_true)
+    y_predicted = scaler.inverse_transform(y_predicted)
 
+    # Optional: more robust Huber (not enabled by default; keep behavior unchanged)
+    if loss_type == "mse":
+        base = (y_predicted - y_true) ** 2
+    elif loss_type == "huber":
+        diff = y_predicted - y_true
+        absd = diff.abs()
+        quad = torch.clamp(absd, max=huber_delta)
+        base = 0.5 * quad.pow(2) + huber_delta * (absd - quad)
+    else:  # "mae"
+        base = (y_predicted - y_true).abs()
 
-def compute_loss(y_true, y_predicted):
-    y_true = standard_scaler_lane.inverse_transform (y_true)
-    y_predicted = standard_scaler_lane.inverse_transform (y_predicted)
-    return masked_mae_loss (y_predicted, y_true)
+    # Original mask logic
+    mask = (y_true != 0).float()
+    # Avoid division by zero when mask is all zeros
+    denom = mask.mean().clamp(min=1e-6)
+    mask = mask / denom
+    base = base * mask
+    base[base != base] = 0  # handle NaN
+    return base.mean()
 
 
 def mask_and_fillna(loss, mask):
@@ -206,7 +348,7 @@ def evaluate(model, dataset='val', batches_seen=0):
             if args.isMissing:
                 x = set_na_randomly(x,args.Missing_ratio)
             output_road,output = model (x_road,x)
-            loss = compute_loss (y, output)
+            loss = compute_loss(y, output, standard_scaler_lane)
             losses.append (loss.item ())
             y_truths.append (y.cpu ())
             y_preds.append (output.cpu ())
@@ -249,43 +391,43 @@ def evaluate(model, dataset='val', batches_seen=0):
 
 def set_na_randomly(tensor, k):
     """
-    在PyTorch张量的seq_len维度上随机设置元素为NA。
+    Randomly set elements to NA along the seq_len dimension of a PyTorch tensor.
 
-    :param tensor: 输入的PyTorch张量，形状为(batch_size, seq_len, input_dim, num_node, out_dim)
-    :param k: 比例，指定在seq_len维度上设置为NA的元素比例
+    :param tensor: Input PyTorch tensor with shape (batch_size, seq_len, input_dim, num_node, out_dim)
+    :param k: Ratio that specifies the proportion of elements along seq_len to set to NA
     """
-    # 确定每个batch和node维度上需要设置为NA的元素数量
+    # Determine how many elements to set to NA for each batch and node dimension
     seq_len = tensor.shape[1]
     num_to_select = int (seq_len * k)
 
-    # 遍历张量的batch_size, input_dim, num_node和out_dim维度
-    for i in range (tensor.shape[0]):  # batch_size维度
-        for j in range (tensor.shape[2]):  # input_dim维度
-            for m in range (tensor.shape[3]):  # num_node维度
-                for n in range (tensor.shape[4]):  # out_dim维度
-                    # 随机选择索引
+    # Iterate over batch_size, input_dim, num_node, and out_dim dimensions
+    for i in range (tensor.shape[0]):  # batch_size dimension
+        for j in range (tensor.shape[2]):  # input_dim dimension
+            for m in range (tensor.shape[3]):  # num_node dimension
+                for n in range (tensor.shape[4]):  # out_dim dimension
+                    # Randomly select indices
                     indices = torch.randperm (seq_len)[:num_to_select]
-                    # 设置为torch.nan
+                    # Set to torch.nan
                     tensor[i, indices, j, m, n] = 1
     return tensor
 
 
 def add_noise(tensor, k, noise_type='uniform', mean=15, std=10, low=-15, high=15):
     """
-    在PyTorch张量的seq_len维度上添加噪声。
+    Add noise along the seq_len dimension of a PyTorch tensor.
 
-    :param tensor: 输入的PyTorch张量，形状为(batch_size, seq_len, input_dim, num_node, out_dim)
-    :param k: 噪声比例，决定了要对多少比例的seq_len维度上的元素添加噪声
-    :param noise_type: 噪声类型，支持'gaussian'高斯噪声和'uniform'均匀噪声
-    :param mean: 高斯噪声的平均值
-    :param std: 高斯噪声的标准差
-    :param low: 均匀噪声的最低值
-    :param high: 均匀噪声的最高值
+    :param tensor: Input PyTorch tensor with shape (batch_size, seq_len, input_dim, num_node, out_dim)
+    :param k: Noise ratio, determining the proportion along seq_len to which noise is added
+    :param noise_type: Noise type, supports 'gaussian' and 'uniform'
+    :param mean: Mean of Gaussian noise
+    :param std: Std of Gaussian noise
+    :param low: Min value of uniform noise
+    :param high: Max value of uniform noise
     """
     seq_len = tensor.shape[1]
     num_to_select = int (seq_len * k)
 
-    # 创建噪声张量
+    # Create the noise tensor
     if noise_type == 'gaussian':
         noise = torch.randn (tensor.shape) * std + mean
         noise = noise.cuda(args.gpu)
@@ -295,11 +437,11 @@ def add_noise(tensor, k, noise_type='uniform', mean=15, std=10, low=-15, high=15
     else:
         raise ValueError ("Unsupported noise type. Choose 'gaussian' or 'uniform'.")
 
-    # 随机选择需要添加噪声的索引
-    for i in range (tensor.shape[0]):  # batch_size维度
-        for j in range (tensor.shape[2]):  # input_dim维度
-            for m in range (tensor.shape[3]):  # num_node维度
-                for n in range (tensor.shape[4]):  # out_dim维度
+    # Randomly select indices to add noise
+    for i in range (tensor.shape[0]):  # batch_size
+        for j in range (tensor.shape[2]):  # input_dim
+            for m in range (tensor.shape[3]):  # num_node
+                for n in range (tensor.shape[4]):  # out_dim
                     indices = torch.randperm (seq_len)[:num_to_select].cuda(args.gpu)
                     tensor[i, indices, j, m, n] += noise[i, indices, j, m, n]
 
@@ -309,16 +451,43 @@ def add_noise(tensor, k, noise_type='uniform', mean=15, std=10, low=-15, high=15
 
 if __name__ == '__main__':
 
-    data_lane = load_dataset (args.dataset_dir, args.batch_size, args.horizon)
-    if args.dataset_name == "PEMS":
+    if args.dataset_name == "PEMSF":
+        data_lane = load_dataset('./Datasets/PEMS_lane43', args.batch_size, args.horizon)
         data_road = load_dataset('./Datasets/PeMS_Road_43', args.batch_size, args.horizon )
+    elif args.dataset_name == "PEMS":
+        data_lane = load_dataset('./Datasets/PEMS_lane40', args.batch_size, args.horizon)
+        data_road = load_dataset('./Datasets/PeMS_Road_40', args.batch_size, args.horizon )
     else:
+        data_lane = load_dataset('./Datasets/Huanan_lane72', args.batch_size, args.horizon)
         data_road = load_dataset ('./Datasets/HuaNan_Road_72', args.batch_size, args.horizon)
     standard_scaler_lane = data_lane['scaler']
     standard_scaler_road = data_road['scaler']
 
-    model =McgVAE(args.seq_len, args.road_num_nodes, args.lane_num_nodes, args.input_dim, args.output_dim ,args.horizon)
+    # model =McgVAE(args.seq_len, args.road_num_nodes, args.lane_num_nodes, args.input_dim, args.output_dim ,args.horizon)
+    model = ScgVAE(args.seq_len, args.road_num_nodes, args.lane_num_nodes, args.input_dim, args.output_dim ,args.horizon, args.patch_len)
+
     model.to (device)
+    loss_balancer = LossBalancer().to(device)
+
+    try:
+        loss_balancer
+    except NameError:
+        loss_balancer = None  # If not using learnable weights, keep None
+
+    early_stopper = EarlyStopping(
+        patience=getattr(args, "patience", 10),
+        min_delta=1e-4  # only improvements >= 1e-4 (4 decimals) count as progress
+    )
+
+    ckpt_path, meta_path = build_ckpt_paths(args.dataset_name, args.horizon)
+    existing_best = maybe_load_existing_best(meta_path)
+    if existing_best is not None:
+        early_stopper.best = existing_best
+        print(f"[checkpoint] found existing best_metric={existing_best:.6f} at {ckpt_path}")
+
+    if os.path.exists(ckpt_path):
+        load_checkpoint(ckpt_path, model=model, optimizer=None, scheduler=None,
+                        loss_balancer=loss_balancer, map_location=device)
 
     """
     Input:
@@ -334,8 +503,9 @@ if __name__ == '__main__':
         >> _, last_states = convlstm(x)
         >> h = last_states[0][0]  # 0 for layer index, 0 for h index
     """
+    optim_params = list(model.parameters()) + (list(loss_balancer.parameters()) if loss_balancer is not None else [])
+    optimizer = torch.optim.Adam(optim_params, lr=args.base_lr, eps=args.epsilon)
 
-    optimizer = torch.optim.Adam (model.parameters (), lr=args.base_lr, eps=args.epsilon)
 
     lr_scheduler = torch.optim.lr_scheduler.MultiStepLR (optimizer, milestones=args.steps,
                                                          gamma=args.lr_decay_ratio)
@@ -364,13 +534,10 @@ if __name__ == '__main__':
             if args.isMissing:
                 x = set_na_randomly(x,args.Missing_ratio)
             output_road,output = model (x_road,x)
-            loss1 = compute_loss (y, output)
-            loss2 = compute_loss (y_road, output_road)
-            loss = loss1+loss2
-
-
+            loss1 = compute_loss(y, output, standard_scaler_lane)
+            loss2 = compute_loss(y_road, output_road, standard_scaler_road)
+            loss = loss_balancer(loss1, loss2)
             losses.append (loss.item ())
-
             loss.backward ()
 
             # gradient clipping - this does it in place
@@ -383,5 +550,25 @@ if __name__ == '__main__':
 
         val_loss, _ = evaluate (model, dataset='val')
 
+        improved = early_stopper.step(val_loss)
+        if improved:
+            # Save only on improvement (avoid redundant saves)
+            save_best_checkpoint(
+                ckpt_path, meta_path,
+                model=model, optimizer=optimizer, scheduler=lr_scheduler,
+                loss_balancer=loss_balancer, best_metric=early_stopper.best,
+                extra_args={
+                    "dataset_name": args.dataset_name,
+                    "horizon": args.horizon,
+                    "epoch": epoch_num,
+                }
+            )
+        if early_stopper.should_stop:
+            print(f"[early stop] triggered at epoch {epoch_num}, best_metric={early_stopper.best:.6f}")
+            break
 
-    test_loss, _ = evaluate (model, dataset='test')
+    if os.path.exists(ckpt_path):
+        load_checkpoint(ckpt_path, model=model, optimizer=None, scheduler=None,
+                        loss_balancer=loss_balancer, map_location=device)
+        print(f"[checkpoint] loaded best model from {ckpt_path} for final testing.")
+    test_loss, _ = evaluate (model, dataset='val')

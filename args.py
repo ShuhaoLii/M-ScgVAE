@@ -3,18 +3,19 @@ import argparse
 def arguments():
     parser = argparse.ArgumentParser ()
     #datasets
-    parser.add_argument ('--gpu', type=int, default=1, help='which gpu to use')
+    parser.add_argument ('--gpu', type=int, default=0, help='which gpu to use')
     parser.add_argument ('--dataset_dir', type=str, default='./Datasets/PEMS_lane43_v2', help='')
-    parser.add_argument ('--dataset_name', type=str, choices=['HuaNan', 'PEMS'], default="PEMS", help='')
+    parser.add_argument ('--dataset_name', type=str, choices=['HuaNan', 'PEMS','PEMSF'], default="PEMS", help='')
     parser.add_argument ('--batch_size', type=int, default=64, help='batch size')
-    parser.add_argument ('--horizon', type=int, default=6)
+    parser.add_argument ('--horizon', type=int, default=3)
     parser.add_argument ('--seq_len', type=int, default=12, help='')
     parser.add_argument ('--input_dim', type=int, default=1)
     parser.add_argument ('--output_dim', type=int, default=1)
-    parser.add_argument ('--lane_num_nodes', type=int, default=43)
+    parser.add_argument ('--lane_num_nodes', type=int, default=40)
     parser.add_argument ('--road_num_nodes', type=int, choices=[8, 18], default=8,help='PeMS:8,HuaNan:18')
     parser.add_argument ('--road_lane_count',  default=[5, 6, 5, 6, 5, 6, 5, 5], help='pems43 [5, 6, 5, 6, 5, 6, 5, 5],pems40 [5,5,5,5,5,5,5,5],huanan [4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4,4]')
     parser.add_argument ('--Correlation_threshold', type=int,default=25, help='')
+    parser.add_argument('--seed', type=int, default=0, help='')
 
 
     parser.add_argument ('--batch_first', type=eval, choices=[True, False], default='True')
@@ -25,9 +26,9 @@ def arguments():
     parser.add_argument ('--epsilon', type=float, default=1.0e-3)
     parser.add_argument ('--steps', type=eval, default=[20, 30, 40, 50])
     parser.add_argument ('--lr_decay_ratio', type=float, default=0.1)
-    parser.add_argument ('--epochs', type=int, default=100)
+    parser.add_argument ('--epochs', type=int, default=1000)
     parser.add_argument ('--max_grad_norm', type=int, default=5)
-    parser.add_argument ('--patience', type=int, default=10)
+    parser.add_argument ('--patience', type=int, default=20)
 
     parser.add_argument ('--d_model', type=int, default=512, help='dimension of model')
     parser.add_argument ('--embed', type=str, default='timeF', help='time features encoding, options:[timeF, fixed, learned]')
@@ -50,7 +51,7 @@ def arguments():
     parser.add_argument ('--padding_patch', default='end', help='None: None; end: padding on the end')
     parser.add_argument ('--isNoise', type=bool, default=False, help='Whether to add noise to the training data')
     parser.add_argument ('--Noise_ratio', type=float, default=0.025, help='Add random noise ratio')
-    parser.add_argument ('--isMissing', type=bool, default=True, help='Whether to mask the true value in the training data')
+    parser.add_argument ('--isMissing', type=bool, default=False, help='Whether to mask the true value in the training data')
     parser.add_argument ('--Missing_ratio', type=float, default=0.01, help='Random mask ratio')
 
     args = parser.parse_args ()
